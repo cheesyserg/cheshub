@@ -36,9 +36,28 @@ function connectionLabel(entry, device) {
 function batteryText(entry) {
   const stored = window.ChesHubRegistry ? window.ChesHubRegistry.loadTelemetry() : {};
   const reading = liveTelemetry[entry.id] || stored[entry.id] || null;
-  const level = reading ? Number(reading.battery) : NaN;
-  if (!Number.isFinite(level)) return "—%";
-  return `${Math.round(level)}%${reading.charging ? " ⚡" : ""}`;
+  // Drivers store battery: null on disconnect, and Number(null) is 0, so a
+  // bare Number() check renders "0%" with the low-battery style when offline.
+  if (!reading || typeof reading.battery !== "number" || !Number.isFinite(reading.battery)) return "—%";
+  return `${Math.round(reading.battery)}%${reading.charging ? " ⚡" : ""}`;
+}
+
+let lastRenderKey = "";
+let visiblePairs = [];
+
+function refreshBatteries(pairs) {
+  pairs.forEach(({ entry, device }) => {
+    readBattery(entry, device).then((reading) => {
+      if (!reading) return;
+      liveTelemetry[entry.id] = reading;
+      if (window.ChesHubRegistry) window.ChesHubRegistry.saveTelemetry(entry.id, reading);
+      const level = Math.round(reading.battery);
+      document.querySelectorAll(`[data-battery-for="${entry.id}"]`).forEach((el) => {
+        el.textContent = `${level}%${reading.charging ? " ⚡" : ""}`;
+        el.classList.toggle("battery-low", level <= 20);
+      });
+    }).catch(() => { /* keep the cached value */ });
+  });
 }
 
 function renderDevices(pairedIds, deviceMap) {
@@ -46,7 +65,18 @@ function renderDevices(pairedIds, deviceMap) {
   const moreHost = document.getElementById("hub-more");
   const paired = REGISTRY.filter((r) => pairedIds.has(r.id));
 
+  /* Every HID connect/disconnect event re-runs checkPairedDevices. Rebuilding
+     the grid each time drops the prefetch links and re-binds every listener,
+     so only repaint when the visible set actually changed. */
+  const renderKey = paired.map((r) => r.id).join(",") + "|" + devicesExpanded;
+  if (renderKey === lastRenderKey) {
+    refreshBatteries(visiblePairs);
+    return;
+  }
+  lastRenderKey = renderKey;
+
   if (!paired.length) {
+    visiblePairs = [];
     grid.innerHTML = `
       <div class="empty-state">
         <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="5"/><path d="M12 6v4"/></svg>
@@ -60,6 +90,9 @@ function renderDevices(pairedIds, deviceMap) {
   const visible = devicesExpanded ? paired : paired.slice(0, LIMIT);
   const remaining = paired.length - visible.length;
   const icons = (window.ChesHubRegistry && window.ChesHubRegistry.icons) || {};
+  visiblePairs = visible
+    .map((entry) => ({ entry, device: deviceMap.get(entry.id) }))
+    .filter((pair) => pair.device);
 
   grid.innerHTML = visible.map((r) => {
     const device = deviceMap.get(r.id);
@@ -121,36 +154,32 @@ function renderDevices(pairedIds, deviceMap) {
     });
   }
 
-  visible.forEach((entry) => {
-    const device = deviceMap.get(entry.id);
-    if (!device) return;
-    readBattery(entry, device).then((reading) => {
-      if (!reading) return;
-      liveTelemetry[entry.id] = reading;
-      if (window.ChesHubRegistry) window.ChesHubRegistry.saveTelemetry(entry.id, reading);
-      const level = Math.round(reading.battery);
-      grid.querySelectorAll(`[data-battery-for="${entry.id}"]`).forEach((el) => {
-        el.textContent = `${level}%${reading.charging ? " ⚡" : ""}`;
-        el.classList.toggle("battery-low", level <= 20);
-      });
-    }).catch(() => { /* keep the cached value */ });
-  });
+  refreshBatteries(visiblePairs);
 }
 
 /* Battery reads are read-only queries copied from each device driver. A failed
    or sleeping link falls back to the last value saved by the studio. */
-async function withOpen(device, task) {
-  const wasOpen = device.opened;
-  if (!wasOpen) {
-    try { await device.open(); } catch (err) { return null; }
-  }
-  try {
-    return await task();
-  } finally {
+/* Two overlapping scans (every onconnect/ondisconnect fires one) would each
+   see `!wasOpen`, both call open(), and the first to finish would close() the
+   device while the other is still reading. Serialise per device instead. */
+const deviceQueue = new WeakMap();
+
+function withOpen(device, task) {
+  const queued = (deviceQueue.get(device) || Promise.resolve()).then(async () => {
+    const wasOpen = device.opened;
     if (!wasOpen) {
-      try { await device.close(); } catch (err) { /* already closed */ }
+      try { await device.open(); } catch (err) { return null; }
     }
-  }
+    try {
+      return await task();
+    } finally {
+      if (!wasOpen) {
+        try { await device.close(); } catch (err) { /* already closed */ }
+      }
+    }
+  });
+  deviceQueue.set(device, queued.catch(() => {}));
+  return queued;
 }
 
 function readTk(device) {
@@ -269,7 +298,13 @@ function readBattery(entry, device) {
   return Promise.resolve(null);
 }
 
+let scanToken = 0;
+
 async function checkPairedDevices() {
+  /* Connect and disconnect events fire in bursts, and each scan awaits two
+     browsers APIs. Only the newest scan may render, so a slow one that lands
+     late cannot paint over a fresher device set. */
+  const token = ++scanToken;
   const pairedIds = new Set();
   const deviceMap = new Map();
 
@@ -293,6 +328,7 @@ async function checkPairedDevices() {
     } catch (err) { /* permission denied */ }
   }
 
+  if (token !== scanToken) return;
   renderDevices(pairedIds, deviceMap);
 }
 

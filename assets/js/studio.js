@@ -10,6 +10,7 @@
 
   let connected = false;
   let expanded = false;
+  let pairToken = 0;
   let pairedIds = new Set();
 
   function renderLink(device) {
@@ -51,6 +52,7 @@
   }
 
   async function refreshPaired() {
+    const token = ++pairToken;
     const ids = new Set();
 
     if (navigator.hid) {
@@ -70,6 +72,8 @@
       } catch (err) { /* permission denied */ }
     }
 
+    // A disconnect event during the scan must not be undone by a late result.
+    if (token !== pairToken) return;
     pairedIds = ids;
     buildDeviceList();
   }

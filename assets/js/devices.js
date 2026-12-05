@@ -89,14 +89,23 @@ window.CHESHUB_DEVICES = [
 
   function loadTelemetry() {
     try {
-      return JSON.parse(localStorage.getItem(TELEMETRY_KEY) || "{}");
+      const all = JSON.parse(localStorage.getItem(TELEMETRY_KEY) || "{}");
+      return all && typeof all === "object" ? all : {};
     } catch (err) {
       return {};
     }
   }
 
+  /* Polling drivers call this every 0.3–1.5 s. Writing an identical block
+     re-serialises the whole telemetry object for nothing, so skip it when the
+     reading has not moved. Reads stay uncached so a studio in another tab is
+     seen on the next render. */
+  let lastTelemetry = "";
   function saveTelemetry(id, data) {
     if (!id || !data) return;
+    const signature = `${id}|${data.battery}|${data.charging}|${data.mode}`;
+    if (signature === lastTelemetry) return;
+    lastTelemetry = signature;
     try {
       const all = loadTelemetry();
       all[id] = Object.assign({}, all[id], data, { at: Date.now() });

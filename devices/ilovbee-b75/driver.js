@@ -305,6 +305,16 @@
     return run;
   }
 
+  /* readCfg() may retry with a sleep between attempts, so exclusive() alone
+     stops two frames from overlapping but not two read-decode flows. This
+     chains whole flows. */
+  let configQueue = Promise.resolve();
+  function withConfigLock(task) {
+    const run = configQueue.then(task, task);
+    configQueue = run.catch(() => {});
+    return run;
+  }
+
   /* Picks the vendor collection carrying the 0x208-byte feature report and
      returns its report id (CDevG5KB::FindHIDDevice keeps "RID" the same way). */
   function pickCollection(dev) {
@@ -741,13 +751,20 @@
   async function sync(quiet) {
     if (!device) return;
     try {
-      cfg = await readCfg();
-      setDiag("diag-cfg", hex(cfg), true);
-      setDiag("diag-error", "—");
-      decodeCfg(cfg);
-      renderAll();
-      await readPower();
-      dirty.cfg = false;
+      /* The poll's refreshFromDevice() also assigns cfg and prevBlock. Both
+         read through exclusive(), but readCfg retries between attempts, so two
+         logical flows could interleave their attempts and the "whichever copy
+         moved wins" heuristic in decodeCfg would pick a stale block. Serialise
+         the whole read-decode-apply sequence, not just the frames. */
+      await withConfigLock(async () => {
+        cfg = await readCfg();
+        setDiag("diag-cfg", hex(cfg), true);
+        setDiag("diag-error", "—");
+        decodeCfg(cfg);
+        renderAll();
+        await readPower();
+        dirty.cfg = false;
+      });
       if (!quiet) toast("Settings read from keyboard");
     } catch (err) {
       setDiag("diag-error", err.message, false);
@@ -824,21 +841,25 @@
     }
     refreshing = true;
     try {
-      const block = await readCfg();
-      if (Object.values(dirty).some(Boolean) || applying) return;
-      asleep = false;
-      if (!cfg || block.some((v, i) => v !== cfg[i])) {
-        activeUntil = performance.now() + ACTIVE_FOR_MS;
-        cfg = block;
-        setDiag("diag-cfg", hex(cfg), true);
-        decodeCfg(cfg);
-        renderLighting();
-        renderSettings();
-      }
-      if (performance.now() - lastPower > POWER_EVERY_MS) {
-        lastPower = performance.now();
-        await readPower();
-      }
+      await withConfigLock(async () => {
+        const block = await readCfg();
+        // Re-check under the lock: a manual Sync or an edit may have landed
+        // while this read was queued.
+        if (Object.values(dirty).some(Boolean) || applying) return;
+        asleep = false;
+        if (!cfg || block.some((v, i) => v !== cfg[i])) {
+          activeUntil = performance.now() + ACTIVE_FOR_MS;
+          cfg = block;
+          setDiag("diag-cfg", hex(cfg), true);
+          decodeCfg(cfg);
+          renderLighting();
+          renderSettings();
+        }
+        if (performance.now() - lastPower > POWER_EVERY_MS) {
+          lastPower = performance.now();
+          await readPower();
+        }
+      });
     } catch (err) {
       // A sleeping wireless keyboard simply stops answering.
       if (link === "wireless") { asleep = true; updateHud(true); }
@@ -1308,7 +1329,7 @@
 
   /* An approximation of each firmware effect, driven by the selected effect,
      colour slot / colourful, brightness and speed. */
-  const preview = { nodes: [], drops: [], snake: 0, raf: 0, lastFrame: 0, nextDrop: 0, last: "" };
+  const preview = { nodes: [], drops: [], snake: 0, raf: 0, lastFrame: 0, nextDrop: 0, last: "", staticSig: "" };
   const SNAKE_PATH = [];
 
   function hsl(h, sat = 1, l = 0.5) {
@@ -1386,6 +1407,7 @@
       const sig = "pk" + JSON.stringify(saved.perKey);
       if (sig === preview.last) return;
       preview.last = sig;
+      preview.staticSig = "";          // the board no longer shows the effect
       nodes.forEach((n) => paintNode(n, saved.perKey[n.key.idx] ? rgb(saved.perKey[n.key.idx]) : null, 1));
       return;
     }
@@ -1400,10 +1422,19 @@
       nodes.forEach((n) => { n.heat = 0; });
     }
 
-    if (fx.hw === 0 || (fx.light && st.bright === 0)) {
-      nodes.forEach((n) => paintNode(n, null, 0));
+    /* Lights off and Steady are the same picture every frame: repainting ~80
+       nodes at 30 fps is wasted work, so paint only when the inputs move. */
+    if (fx.hw === 0 || fx.hw === 1 || (fx.light && st.bright === 0)) {
+      const fixedColor = fx.hw === 1 && fx.color && !st.colorful ? rgb(palette(fx.hw)[st.slot]) : null;
+      const level = fx.light ? LIGHT_HW[st.bright] / LIGHT_HW[LIGHT_HW.length - 1] : 1;
+      const dark = fx.hw === 0 || level === 0;
+      const sig = `${fx.hw}|${level.toFixed(2)}|${fixedColor ? fixedColor.join(",") : "rainbow"}`;
+      if (sig === preview.staticSig) return;
+      preview.staticSig = sig;
+      nodes.forEach((n) => paintNode(n, dark ? null : (fixedColor || hsl(keyHue(n.key.id, 0))), level));
       return;
     }
+    preview.staticSig = "";
 
     const level = fx.light ? LIGHT_HW[st.bright] / LIGHT_HW[LIGHT_HW.length - 1] : 1;
     const rate = fx.speed ? 0.35 + st.speed * 0.4 : 0.8;
@@ -1569,7 +1600,11 @@
       if (!lightable(key)) return;
       saved.perKey[key.idx] = paintColor;
       markDirty("keyRgb");
-      renderKeyboard();
+      /* Repaint just this key. Rebuilding the board (~80 buttons) also
+         restarted the rAF preview for a one-colour change. */
+      const node = preview.nodes.find((n) => n.key.id === key.id);
+      if (node) paintNode(node, rgb(paintColor), 1);
+      renderDirty();
       return;
     }
     selectedKey = id;

@@ -321,6 +321,7 @@ let macroMode = "once";      // once | repeat | toggle | hold
 let macroRepeat = 1;
 let lastStepAt = 0;          // timestamp of the previous recorded event, for auto delays
 let recording = false;
+let diagCollectionsKey = "";
 
 const $ = (id) => document.getElementById(id);
 
@@ -430,7 +431,33 @@ function describeReply(cmd, reply) {
   };
 }
 
+/* ------------------------------------------------------------------ framing */
+
+/* There is one reply slot (`pending`) and no framing byte to tell two replies
+   apart, so two overlapping commands can each consume the other's
+   acknowledgement. The vendor tool is strictly request/response, so every
+   command goes through this queue — Apply All, button writes, the poll and a
+   macro upload can no longer interleave. */
+let queue = Promise.resolve();
+
+function exclusive(task) {
+  const run = queue.then(task, task);
+  queue = run.catch(() => {});
+  return run;
+}
+
 async function sendCommand(cmd, payload, lenByte, opts = {}) {
+  // Call sites read `.ok`/`.error` rather than catching, so never reject here.
+  return exclusive(() => sendCommandNow(cmd, payload, lenByte, opts))
+    .catch((err) => {
+      const message = err && err.message ? err.message : String(err);
+      lastWriteError = message;
+      lastResult = `0x${cmd.toString(16)} -> ${message}`;
+      return { ok: false, error: message };
+    });
+}
+
+async function sendCommandNow(cmd, payload, lenByte, opts = {}) {
   if (!hidDevice || !hidDevice.opened) {
     lastResult = "not connected";
     return { ok: false, error: "not connected" };
@@ -766,7 +793,9 @@ async function requestPairWith(filters, label) {
 }
 
 /* Send the open-time read to one specific interface without disturbing the
-   attached one. Returns the reply bytes, or null. */
+   attached one. Returns the reply bytes, or null. The whole swap is held under
+   the queue, so the probe uses the inner call — going through sendCommand()
+   here would wait on a queue its own frame is holding. */
 async function probeDeviceOnce(device) {
   if (!device.opened) {
     try {
@@ -775,19 +804,24 @@ async function probeDeviceOnce(device) {
       return null;
     }
   }
-  const prevDevice = hidDevice;
-  const prevReportId = outputReportId;
-  hidDevice = device;
-  outputReportId = pickReportId(device);
-  device.oninputreport = (event) => {
-    const bytes = new Uint8Array(event.data.buffer);
-    logWire("RX", bytes);
-    if (pending) pending(bytes);
-  };
-  const res = await sendCommand(CMD.INFO, [], 0, { isWrite: false });
-  hidDevice = prevDevice;
-  outputReportId = prevReportId;
-  return res.reply || null;
+  return exclusive(async () => {
+    const prevDevice = hidDevice;
+    const prevReportId = outputReportId;
+    hidDevice = device;
+    outputReportId = pickReportId(device);
+    device.oninputreport = (event) => {
+      const bytes = new Uint8Array(event.data.buffer);
+      logWire("RX", bytes);
+      if (pending) pending(bytes);
+    };
+    try {
+      const res = await sendCommandNow(CMD.INFO, [], 0, { isWrite: false });
+      return res.reply || null;
+    } finally {
+      hidDevice = prevDevice;
+      outputReportId = prevReportId;
+    }
+  });
 }
 
 /* Chrome grants one interface per pairing and they all share a product name in
@@ -1026,12 +1060,13 @@ function updateDiagnostics() {
   const set = (id, text, cls) => {
     const el = $(id);
     if (!el) return;
-    el.textContent = text;
+    if (el.textContent !== text) el.textContent = text;
     el.classList.remove("diag-ok", "diag-bad");
     if (cls) el.classList.add("diag-" + cls);
   };
 
   if (!hidDevice) {
+    diagCollectionsKey = "";
     set("diag-product", "not connected");
     set("diag-ids", "—");
     set("diag-interface", "—");
@@ -1061,8 +1096,14 @@ function updateDiagnostics() {
   set("diag-last", lastResult);
   set("diag-error", lastWriteError || "—", lastWriteError ? "bad" : "");
 
+  /* Collections are fixed at attach time; rebuilding this list on every
+     command (twice per Apply All) throws away nodes for nothing. */
+  const colKey = (hidDevice.collections || [])
+    .map((c) => `${c.usagePage}/${c.usage}/${(c.inputReports || []).length}/${(c.outputReports || []).length}/${(c.featureReports || []).length}`)
+    .join("|");
   const list = $("diag-collections");
-  if (list) {
+  if (list && colKey !== diagCollectionsKey) {
+    diagCollectionsKey = colKey;
     const rows = (hidDevice.collections || []).map((c) => `
       <div class="diag-row">
         <span>usage page</span>
@@ -1286,10 +1327,10 @@ function buildProfiles() {
   list.innerHTML = Object.keys(profiles).length
     ? Object.entries(profiles).map(([name, saved]) => `
         <div class="profile-row">
-          <span class="profile-name">${name}</span>
-          <span class="profile-meta">${saved.savedAt || ""}</span>
-          <button class="btn-ghost small" data-load="${name}" type="button">Load</button>
-          <button class="btn-ghost small" data-del="${name}" type="button">Delete</button>
+          <span class="profile-name">${escAttr(name)}</span>
+          <span class="profile-meta">${escAttr(saved.savedAt || "")}</span>
+          <button class="btn-ghost small" data-load="${escAttr(name)}" type="button">Load</button>
+          <button class="btn-ghost small" data-del="${escAttr(name)}" type="button">Delete</button>
         </div>`).join("")
     : `<div class="macro-empty">No saved profiles</div>`;
 
@@ -1322,7 +1363,7 @@ function buildProfiles() {
     btn.onclick = () => {
       const profilesNow = loadProfiles();
       delete profilesNow[btn.dataset.del];
-      localStorage.setItem("tk-gm012.profiles", JSON.stringify(profilesNow));
+      try { localStorage.setItem("tk-gm012.profiles", JSON.stringify(profilesNow)); } catch (err) { /* storage disabled */ }
       buildProfiles();
     };
   });
@@ -1462,7 +1503,7 @@ function saveProfile() {
     },
     savedAt: new Date().toISOString().slice(0, 10)
   };
-  localStorage.setItem("tk-gm012.profiles", JSON.stringify(profiles));
+  try { localStorage.setItem("tk-gm012.profiles", JSON.stringify(profiles)); } catch (err) { /* storage disabled */ }
   buildProfiles();
   showToast(`Saved "${name}"`);
 }

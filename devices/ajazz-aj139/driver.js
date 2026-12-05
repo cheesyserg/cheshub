@@ -37,7 +37,7 @@ let activePolling = 1000;
 let activeLOD = 1;
 
 let pendingRequest = null;
-let isBusBusy = false;
+let queue = Promise.resolve();
 let autoSyncInterval = null;
 
 function showToast(msg) {
@@ -57,7 +57,7 @@ function setShellColor(fileName) {
   const swatchWhite = document.getElementById("swatch-white");
   if (swatchBlack) swatchBlack.classList.toggle("active", fileName.includes("black"));
   if (swatchWhite) swatchWhite.classList.toggle("active", fileName.includes("white"));
-  localStorage.setItem("cheshub_mouse_shell", fileName);
+  try { localStorage.setItem("cheshub_mouse_shell", fileName); } catch (e) { /* storage disabled */ }
 }
 
 function updateDpiLedGlow(stageIndex) {
@@ -123,14 +123,13 @@ function updateTelemetryHUD(connected, batteryPct = null, charging = false, mode
 }
 
 function initUI() {
-  const stored = localStorage.getItem("cheshub_mouse_shell") || "images/black.png";
+  let stored = "images/black.png";
+  try { stored = localStorage.getItem("cheshub_mouse_shell") || stored; } catch (e) { /* storage disabled */ }
   setShellColor(stored.includes("/") ? stored : "images/" + stored);
 
   const grid = document.getElementById("lighting-grid");
   if (grid) {
-    grid.innerHTML = "";
-    STREAMER_MODES.forEach(m => {
-      grid.innerHTML += `
+    grid.innerHTML = STREAMER_MODES.map(m => `
         <div class="rgb-card ${m.val === activeStreamerMode ? "active" : ""}" onclick="testStreamerMode(${m.val})">
           <div class="rgb-preview" style="background: ${m.preview};"></div>
           <div>
@@ -138,30 +137,30 @@ function initUI() {
             <div class="rgb-desc">${m.desc}</div>
           </div>
         </div>
-      `;
-    });
+      `).join("");
   }
 
   const dpiContainer = document.getElementById("dpi-stage-rows");
   if (dpiContainer) {
-    dpiContainer.innerHTML = "";
+    const rows = [];
     for (let i = 0; i < 6; i++) {
       const col = DPI_STAGE_COLORS[i];
-      dpiContainer.innerHTML += `
+      rows.push(`
         <div class="form-row">
           <label class="dpi-stage-pick">
-            <input type="radio" name="dpi_active" class="stage-radio" ${i === activeDpiIndex ? "checked" : ""} onchange="activeDpiIndex = ${i}; updateDpiLedGlow(${i}); writeFullConfig();">
+            <input type="radio" name="dpi_active" class="stage-radio" ${i === activeDpiIndex ? "checked" : ""} onchange="activeDpiIndex = ${i}; updateDpiLedGlow(${i}); scheduleWrite(0);">
             <span class="dpi-stage-dot" style="background:${col.hex}"></span>
             <span class="dpi-stage-name">Stage ${i + 1}</span>
           </label>
           <div class="slider-wrap">
             <input type="range" id="dpi-rng-${i}" min="50" max="12000" step="50" value="${currentDpis[i]}"
-                   oninput="currentDpis[${i}] = parseInt(this.value); document.getElementById('dpi-lbl-${i}').innerText = this.value + ' DPI'; debouncedWrite();">
+                   oninput="currentDpis[${i}] = parseInt(this.value); document.getElementById('dpi-lbl-${i}').innerText = this.value + ' DPI'; scheduleWrite(400);">
             <span class="val-badge" id="dpi-lbl-${i}">${currentDpis[i]} DPI</span>
           </div>
         </div>
-      `;
+      `);
     }
+    dpiContainer.innerHTML = rows.join("");
   }
 
   const optionsHtml = Object.keys(KEY_BINDINGS).map(k => `<option value="${k}">${k}</option>`).join("");
@@ -181,31 +180,48 @@ function initUI() {
   handleLightingModeChange(activeStreamerMode);
 }
 
+/* One command at a time on the wire, like every other ChesHub transport. */
+function exclusive(task) {
+  const run = queue.then(task, task);
+  queue = run.catch(() => {});
+  return run;
+}
+
+/* Was `new Promise(async ...)` with a single `pendingRequest` slot and a
+   timeout that only cleared the slot if it was still occupied: an overlapping
+   call stole the slot, the first timer then cleared the second call's slot,
+   and that promise never settled — leaving the old isBusBusy flag stuck and
+   the write retry looping forever. Each request now owns a token, so a late
+   timer can only settle its own request. */
 function transact(sendPkt, matchFn, timeoutMs = 250) {
-  return new Promise(async (resolve) => {
+  return exclusive(() => new Promise((resolve) => {
     if (!hidDevice || !hidDevice.opened) return resolve(null);
+    let settled = false;
+    const request = {};
     let timer = null;
-    
+
     const complete = (data) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      pendingRequest = null;
+      if (pendingRequest === request) pendingRequest = null;
       resolve(data);
     };
 
-    pendingRequest = { matchFn, resolve: complete };
+    request.matchFn = matchFn;
+    request.resolve = complete;
+    pendingRequest = request;
 
-    timer = setTimeout(() => {
-      if (pendingRequest) complete(null);
-    }, timeoutMs);
+    timer = setTimeout(() => complete(null), timeoutMs);
 
-    try { await hidDevice.sendReport(0, new Uint8Array(sendPkt.slice(1))); } 
-    catch (e) { complete(null); }
-  });
+    Promise.resolve()
+      .then(() => hidDevice.sendReport(0, new Uint8Array(sendPkt.slice(1))))
+      .catch(() => complete(null));
+  }));
 }
 
 async function pollHardwareLightState() {
-  if (!hidDevice || !hidDevice.opened || isBusBusy) return;
-  isBusBusy = true;
+  if (!hidDevice || !hidDevice.opened) return;
   try {
     const cfgPacket = new Array(65).fill(0);
     cfgPacket[1] = 0x55; cfgPacket[2] = 0x0E; cfgPacket[3] = 0xA5; cfgPacket[4] = 0x0B; cfgPacket[5] = 0x30;
@@ -217,9 +233,7 @@ async function pollHardwareLightState() {
         handleLightingModeChange(hwMode);
       }
     }
-  } finally {
-    isBusBusy = false;
-  }
+  } catch (e) { /* the bus is busy with a write; the next tick retries */ }
 }
 
 function setupHardwareListener() {
@@ -252,6 +266,24 @@ function setupHardwareListener() {
   };
 }
 
+/* The 1.2 s poll would otherwise keep querying a device that is gone, and the
+   next connect handler would stack a second interval on top of it. */
+function teardown() {
+  clearInterval(autoSyncInterval);
+  autoSyncInterval = null;
+  clearTimeout(writeTimer);
+  pendingRequest = null;
+  hidDevice = null;
+  updateTelemetryHUD(false, null, false, "NONE");
+}
+
+navigator.hid?.addEventListener("disconnect", (event) => {
+  if (event.device === hidDevice) {
+    teardown();
+    showToast("Mouse disconnected");
+  }
+});
+
 // Auto-connect on startup if previously paired
 async function tryAutoConnect() {
   if (!navigator.hid) return;
@@ -267,53 +299,57 @@ async function tryAutoConnect() {
       )
     );
 
-    if (match) {
-      hidDevice = match;
-      if (!hidDevice.opened) await hidDevice.open();
-
-      const isWireless = hidDevice.vendorId === 0xA8A5;
-      updateTelemetryHUD(true, null, false, isWireless ? "2.4G Wireless" : "USB Wired");
-      setupHardwareListener();
-      await syncHardwareState();
-      
-      clearInterval(autoSyncInterval);
-      autoSyncInterval = setInterval(pollHardwareLightState, 1200);
-
-      showToast("Auto-connected to AJ139");
-    }
+    if (match) await startSession(match, "Auto-connected to AJ139");
   } catch (e) {
     console.warn("Auto-connect failed:", e);
   }
 }
 
+/* Shared by auto-connect and the Connect button. `connecting` stops the two
+   from opening the same HID handle at once. */
+let connecting = false;
+
+async function startSession(dev, message) {
+  if (connecting) return;
+  connecting = true;
+  try {
+    hidDevice = dev;
+    if (!hidDevice.opened) await hidDevice.open();
+
+    const isWireless = hidDevice.vendorId === 0xA8A5;
+    updateTelemetryHUD(true, null, false, isWireless ? "2.4G Wireless" : "USB Wired");
+    setupHardwareListener();
+    await syncHardwareState();
+
+    clearInterval(autoSyncInterval);
+    autoSyncInterval = setInterval(pollHardwareLightState, 1200);
+    showToast(message);
+  } catch (err) {
+    try { await hidDevice?.close(); } catch (e) {}
+    hidDevice = null;
+    showToast("Connection failed.");
+  } finally {
+    connecting = false;
+  }
+}
+
 async function connectOrApply() {
-  if (!hidDevice || !hidDevice.opened) {
-    try {
-      const devices = await navigator.hid.requestDevice({ filters: TARGET_FILTERS });
-      if (devices.length === 0) return;
-      hidDevice = devices[0];
-      if (!hidDevice.opened) await hidDevice.open();
-
-      const isWireless = hidDevice.vendorId === 0xA8A5;
-      updateTelemetryHUD(true, null, false, isWireless ? "2.4G Wireless" : "USB Wired");
-      setupHardwareListener();
-      await syncHardwareState();
-      
-      clearInterval(autoSyncInterval);
-      autoSyncInterval = setInterval(pollHardwareLightState, 1200);
-
-      showToast("Connected to ChesHub Ecosystem");
-    } catch (err) {
-      showToast("Connection failed.");
-    }
-  } else {
+  if (hidDevice && hidDevice.opened) {
     writeFullConfig();
+    return;
+  }
+  if (connecting) return;
+  try {
+    const devices = await navigator.hid.requestDevice({ filters: TARGET_FILTERS });
+    if (!devices.length) return;
+    await startSession(devices[0], "Connected to ChesHub Ecosystem");
+  } catch (err) {
+    showToast("Connection failed.");
   }
 }
 
 async function syncHardwareState() {
-  if (!hidDevice || !hidDevice.opened || isBusBusy) return;
-  isBusBusy = true;
+  if (!hidDevice || !hidDevice.opened) return;
 
   try {
     const cfgPacket = new Array(65).fill(0);
@@ -396,87 +432,96 @@ async function syncHardwareState() {
       }
     }
     showToast("Device registers synchronized");
-  } finally { isBusBusy = false; }
+  } catch (e) {
+    showToast("Sync failed: " + e.message);
+  }
 }
 
 async function testStreamerMode(modeVal) {
   handleLightingModeChange(modeVal);
-  if (!hidDevice || !hidDevice.opened || isBusBusy) return;
-  try {
-    const livePacket = new Array(65).fill(0);
-    livePacket[1] = 0x55; livePacket[2] = 0x21; livePacket[5] = 0x03; livePacket[11] = activeStreamerMode;
-    await hidDevice.sendReport(0, new Uint8Array(livePacket.slice(1)));
-  } catch (e) {}
+  if (!hidDevice || !hidDevice.opened) return;
+  // Goes through the queue so a preview never lands between the two reports
+  // of an in-flight writeFullConfig().
+  await exclusive(async () => {
+    if (!hidDevice || !hidDevice.opened) return;
+    try {
+      const livePacket = new Array(65).fill(0);
+      livePacket[1] = 0x55; livePacket[2] = 0x21; livePacket[5] = 0x03; livePacket[11] = activeStreamerMode;
+      await hidDevice.sendReport(0, new Uint8Array(livePacket.slice(1)));
+    } catch (e) {}
+  });
+}
+
+/* Writes coalesce: a burst of slider input marks the config dirty and each
+   edit reschedules the same serialised write instead of queueing a full
+   2-report write behind the previous one. */
+let writeTimer = null;
+let writing = null;
+
+function scheduleWrite(delay = 40) {
+  if (!hidDevice || !hidDevice.opened) return;
+  clearTimeout(writeTimer);
+  writeTimer = setTimeout(() => {
+    // The device can vanish between scheduling and firing.
+    if (!hidDevice || !hidDevice.opened) return;
+    if (writing) { scheduleWrite(delay); return; }
+    writing = writeFullConfig().finally(() => { writing = null; });
+  }, delay);
 }
 
 async function writeFullConfig() {
   if (!hidDevice || !hidDevice.opened) return connectOrApply();
-  
-  // Wait for busy bus rather than aborting the write
-  if (isBusBusy) {
-    setTimeout(writeFullConfig, 50);
-    return;
-  }
-  isBusBusy = true;
 
-  try {
-    const pollingMap = { 125: 1, 250: 2, 500: 3, 1000: 4 };
-    let sensorFlag = 0;
-    if (document.getElementById("chk-linesnap")?.checked) sensorFlag |= 0x01;
-    if (document.getElementById("chk-ripple")?.checked) sensorFlag |= 0x10;
-    if (document.getElementById("chk-motion-sync")?.checked) sensorFlag |= 0x20;
+  return exclusive(async () => {
+    if (!hidDevice || !hidDevice.opened) return;
+    try {
+      const pollingMap = { 125: 1, 250: 2, 500: 3, 1000: 4 };
+      let sensorFlag = 0;
+      if (document.getElementById("chk-linesnap")?.checked) sensorFlag |= 0x01;
+      if (document.getElementById("chk-ripple")?.checked) sensorFlag |= 0x10;
+      if (document.getElementById("chk-motion-sync")?.checked) sensorFlag |= 0x20;
 
-    const pkt = new Array(65).fill(0);
-    pkt[1] = 0x55; pkt[2] = 0x0F; pkt[3] = 0xAE; pkt[4] = 0x0A; pkt[5] = 0x30;
-    pkt[6] = 0x01; pkt[7] = 0x01; pkt[8] = 0x01; pkt[9] = 0x00;
-    pkt[10] = activeStreamerMode;
-    pkt[11] = pollingMap[activePolling] || 4;
-    pkt[12] = 6;
-    pkt[13] = activeDpiIndex + 1;
+      const pkt = new Array(65).fill(0);
+      pkt[1] = 0x55; pkt[2] = 0x0F; pkt[3] = 0xAE; pkt[4] = 0x0A; pkt[5] = 0x30;
+      pkt[6] = 0x01; pkt[7] = 0x01; pkt[8] = 0x01; pkt[9] = 0x00;
+      pkt[10] = activeStreamerMode;
+      pkt[11] = pollingMap[activePolling] || 4;
+      pkt[12] = 6;
+      pkt[13] = activeDpiIndex + 1;
 
-    for (let i = 0; i < 6; i++) {
-      pkt[14 + i * 2] = currentDpis[i] & 0xFF;
-      pkt[15 + i * 2] = (currentDpis[i] >> 8) & 0xFF;
-    }
+      for (let i = 0; i < 6; i++) {
+        pkt[14 + i * 2] = currentDpis[i] & 0xFF;
+        pkt[15 + i * 2] = (currentDpis[i] >> 8) & 0xFF;
+      }
 
-    pkt[49] = document.getElementById("chk-invert-scroll")?.checked ? 1 : 0;
-    pkt[50] = activeLOD;
-    pkt[51] = sensorFlag;
-    pkt[52] = parseInt(document.getElementById("rng-debounce")?.value || 8);
-    pkt[53] = parseInt(document.getElementById("rng-sleep")?.value || 10);
-    pkt[54] = document.getElementById("chk-esports")?.checked ? 1 : 0;
-    pkt[55] = document.getElementById("chk-move-wake")?.checked ? 1 : 0;
+      pkt[49] = document.getElementById("chk-invert-scroll")?.checked ? 1 : 0;
+      pkt[50] = activeLOD;
+      pkt[51] = sensorFlag;
+      pkt[52] = parseInt(document.getElementById("rng-debounce")?.value || 8);
+      pkt[53] = parseInt(document.getElementById("rng-sleep")?.value || 10);
+      pkt[54] = document.getElementById("chk-esports")?.checked ? 1 : 0;
+      pkt[55] = document.getElementById("chk-move-wake")?.checked ? 1 : 0;
 
-    await hidDevice.sendReport(0, new Uint8Array(pkt.slice(1)));
-    
-    const btnPkt = new Array(65).fill(0);
-    btnPkt[1] = 0x55; btnPkt[2] = 0x09; btnPkt[3] = 0xA5; btnPkt[4] = 0x22; btnPkt[5] = 0x20;
-    for (let i = 0; i < 6; i++) {
-      const selected = document.getElementById(`btn-select-${i}`)?.value || "Left Click";
-      const bytes = KEY_BINDINGS[selected] || [32, 0, 0, 0];
-      btnPkt[9 + i * 4] = bytes[0]; btnPkt[10 + i * 4] = bytes[1];
-      btnPkt[11 + i * 4] = bytes[2]; btnPkt[12 + i * 4] = bytes[3];
-    }
-    await hidDevice.sendReport(0, new Uint8Array(btnPkt.slice(1)));
-    
-    showToast("Settings applied to mouse memory");
-  } catch (err) { showToast("Write failed: " + err.message); } 
-  finally { isBusBusy = false; }
+      await hidDevice.sendReport(0, new Uint8Array(pkt.slice(1)));
+
+      const btnPkt = new Array(65).fill(0);
+      btnPkt[1] = 0x55; btnPkt[2] = 0x09; btnPkt[3] = 0xA5; btnPkt[4] = 0x22; btnPkt[5] = 0x20;
+      for (let i = 0; i < 6; i++) {
+        const selected = document.getElementById(`btn-select-${i}`)?.value || "Left Click";
+        const bytes = KEY_BINDINGS[selected] || [32, 0, 0, 0];
+        btnPkt[9 + i * 4] = bytes[0]; btnPkt[10 + i * 4] = bytes[1];
+        btnPkt[11 + i * 4] = bytes[2]; btnPkt[12 + i * 4] = bytes[3];
+      }
+      await hidDevice.sendReport(0, new Uint8Array(btnPkt.slice(1)));
+
+      showToast("Settings applied to mouse memory");
+    } catch (err) { showToast("Write failed: " + err.message); }
+  });
 }
 
-function debounce(func, wait) {
-  let timeout;
-  return function(...args) {
-    clearTimeout(timeout);
-    timeout = setTimeout(() => func.apply(this, args), wait);
-  };
+function onceConnected(task) {
+  if (hidDevice && hidDevice.opened) task();
 }
-
-const debouncedWrite = debounce(() => {
-  if (hidDevice && hidDevice.opened) {
-    writeFullConfig();
-  }
-}, 400);
 
 window.addEventListener("DOMContentLoaded", async () => {
   initUI();
@@ -489,27 +534,17 @@ window.addEventListener("DOMContentLoaded", async () => {
   const lockBtn = document.getElementById("btn-lock-connect");
   if (lockBtn) lockBtn.onclick = connectOrApply;
 
+  // Every edit path funnels through scheduleWrite so concurrent edits collapse
+  // into one write instead of stacking full 2-report writes behind each other.
   document.querySelectorAll("select, .toggle input").forEach(el => {
-    el.addEventListener("change", () => {
-      if (hidDevice && hidDevice.opened) {
-        writeFullConfig();
-      }
-    });
+    el.addEventListener("change", () => onceConnected(() => scheduleWrite(0)));
   });
 
   document.querySelectorAll("input[type='range']").forEach(rng => {
-    rng.addEventListener("input", () => {
-      debouncedWrite();
-    });
+    rng.addEventListener("input", () => onceConnected(() => scheduleWrite(400)));
   });
 
   document.querySelectorAll(".segmented .seg-btn").forEach(btn => {
-    btn.addEventListener("click", () => {
-      setTimeout(() => {
-        if (hidDevice && hidDevice.opened) {
-          writeFullConfig();
-        }
-      }, 50);
-    });
+    btn.addEventListener("click", () => onceConnected(() => scheduleWrite(50)));
   });
 });

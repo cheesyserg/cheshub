@@ -62,8 +62,11 @@
     if (!document.body) return;
     const hasImage = !!data.image;
 
-    const motion = document.getElementById("chk-motion");
-    if (motion) motion.checked = data.motion;
+    /* A page can show these controls twice (its own Appearance tab and the
+       shared dialog), so update every copy rather than the first one found. */
+    document.querySelectorAll("[data-motion], #chk-motion").forEach((el) => {
+      el.checked = data.motion;
+    });
 
     document.querySelectorAll(".wallpaper-swatch").forEach((swatch) => {
       swatch.classList.toggle("active", !hasImage && swatch.dataset.preset === data.preset);
@@ -73,18 +76,19 @@
       swatch.classList.toggle("active", swatch.dataset.accent === data.accent);
     });
 
-    const clear = document.getElementById("btn-wallpaper-clear");
-    if (clear) clear.disabled = !hasImage;
+    document.querySelectorAll("[data-wallpaper-clear], #btn-wallpaper-clear").forEach((el) => {
+      el.disabled = !hasImage;
+    });
 
-    const choose = document.getElementById("btn-wallpaper-file");
-    if (choose) choose.textContent = hasImage ? "Replace Image" : "Choose Image";
+    document.querySelectorAll("[data-wallpaper-choose], #btn-wallpaper-file").forEach((el) => {
+      el.textContent = hasImage ? "Replace Image" : "Choose Image";
+    });
 
-    const status = document.getElementById("wallpaper-status");
-    if (status) {
-      status.textContent = hasImage
+    document.querySelectorAll("[data-wallpaper-status], #wallpaper-status").forEach((el) => {
+      el.textContent = hasImage
         ? "Custom image in use. It stays in this browser."
         : "Using the built-in backdrop.";
-    }
+    });
   }
 
   function readFile(file) {
@@ -122,9 +126,27 @@
     reader.readAsDataURL(file);
   }
 
-  /* Wires the controls inside the TK Appearance tab or the shared dialog. */
+  /* Finds a control inside a scope. Studio pages that ship their own Appearance
+     tab use ids; the shared dialog uses data hooks so it never duplicates those
+     ids (duplicate ids make apply() update one control while the user sees the
+     other). */
+  function query(root, hook, ...ids) {
+    const local = root.querySelector(`[data-${hook}]`);
+    if (local) return local;
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (el) return el;
+    }
+    return null;
+  }
+
+  const bound = new WeakSet();
+
   function wireControls(root) {
-    const motion = root.querySelector("#chk-motion");
+    if (bound.has(root)) return;
+    bound.add(root);
+
+    const motion = query(root, "motion", "chk-motion");
     if (motion) {
       motion.addEventListener("change", (event) => {
         data.motion = event.target.checked;
@@ -133,8 +155,8 @@
       });
     }
 
-    const fileInput = root.querySelector("#inp-wallpaper-file");
-    const choose = root.querySelector("#btn-wallpaper-file");
+    const fileInput = query(root, "wallpaper-input", "inp-wallpaper-file");
+    const choose = query(root, "wallpaper-choose", "btn-wallpaper-file");
     if (choose && fileInput) {
       choose.addEventListener("click", () => fileInput.click());
       fileInput.addEventListener("change", (event) => {
@@ -144,7 +166,7 @@
       });
     }
 
-    const clear = root.querySelector("#btn-wallpaper-clear");
+    const clear = query(root, "wallpaper-clear", "btn-wallpaper-clear");
     if (clear) {
       clear.addEventListener("click", () => {
         data.image = "";
@@ -194,18 +216,18 @@
               <div class="form-label">Animate backdrop</div>
               <div class="form-hint">Slow drift of the colours or the wallpaper.</div>
             </div>
-            <label class="toggle"><input type="checkbox" id="chk-motion" checked><span class="slider"></span></label>
+            <label class="toggle"><input type="checkbox" data-motion checked><span class="slider"></span></label>
           </div>
 
           <div class="form-row">
             <div class="form-info">
               <div class="form-label">Custom image</div>
-              <div class="form-hint" id="wallpaper-status">Using the built-in backdrop.</div>
+              <div class="form-hint" data-wallpaper-status>Using the built-in backdrop.</div>
             </div>
             <div class="wallpaper-actions">
-              <input type="file" id="inp-wallpaper-file" accept="image/*" hidden>
-              <button class="btn-ghost" id="btn-wallpaper-file" type="button">Choose Image</button>
-              <button class="btn-ghost" id="btn-wallpaper-clear" type="button">Remove</button>
+              <input type="file" data-wallpaper-input accept="image/*" hidden>
+              <button class="btn-ghost" data-wallpaper-choose type="button">Choose Image</button>
+              <button class="btn-ghost" data-wallpaper-clear type="button">Remove</button>
             </div>
           </div>
         </div>

@@ -27,9 +27,25 @@ const BUILTIN_PRESETS = [
 let port = null, reader = null, writer = null;
 let readLoopPromise = null;
 let isDisconnecting = false;
-let customPresets = JSON.parse(localStorage.getItem('tozo_custom_presets') || '{}');
+let isConnecting = false;
+let customPresets = loadPresets();
 let activeCustomPreset = "";
 let sliders = [], gainLabels = [];
+
+function loadPresets() {
+  try {
+    const raw = JSON.parse(localStorage.getItem('tozo_custom_presets') || '{}');
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch (err) {
+    return {};
+  }
+}
+
+function savePresets() {
+  try {
+    localStorage.setItem('tozo_custom_presets', JSON.stringify(customPresets));
+  } catch (err) { /* storage disabled or full */ }
+}
 
 // --- Toast & HUD Helpers ---
 const toast = (msg) => {
@@ -53,7 +69,8 @@ const setHud = (status, battery, mode) => {
 
   if (status && window.ChesHub) window.ChesHub.setConnected(status === "ONLINE");
 
-  if (battery !== undefined && battery !== null && window.ChesHubRegistry) {
+  if (battery !== undefined && window.ChesHubRegistry) {
+    // battery: null on disconnect, so the hub shows "--%" instead of a live 0%.
     const reading = { battery };
     if (mode) reading.mode = mode;
     window.ChesHubRegistry.saveTelemetry(document.body.dataset.device, reading);
@@ -77,6 +94,10 @@ async function connectOrApply() {
     await disconnect();
     return;
   }
+  // The serial picker is async and the button is live the whole time; a second
+  // click would open a second requestPort() dialog on top of the first.
+  if (isConnecting) return;
+  isConnecting = true;
   try {
     port = await navigator.serial.requestPort();
     await port.open({ baudRate: 115200 });
@@ -93,9 +114,13 @@ async function connectOrApply() {
     readLoopPromise = readLoop();
     setTimeout(() => requestMasterState(), 500);
   } catch (err) {
-    setHud("ERROR", 0, "BLUETOOTH SERIAL");
+    port = null;
+    writer = null;
+    setHud("ERROR", null, "BLUETOOTH SERIAL");
     setStatus("Status: Connection Failed.");
     toast("Connection failed: " + err.message);
+  } finally {
+    isConnecting = false;
   }
 }
 
@@ -117,9 +142,7 @@ async function disconnect() {
   }
 
   if (writer) {
-    try {
-      writer.releaseLock();
-    } catch (e) {}
+    try { writer.releaseLock(); } catch (e) {}
     writer = null;
   }
 
@@ -131,8 +154,12 @@ async function disconnect() {
   }
 
   isDisconnecting = false;
+  setOffline();
+}
 
-  setHud("STANDBY", 0, "BLUETOOTH LE");
+/* Shared by a user disconnect and the browser's own disconnect event. */
+function setOffline() {
+  setHud("STANDBY", null, "BLUETOOTH LE");
   setStatus("Status: Disconnected.");
 
   const batteryLbl = document.getElementById("batteryLbl");
@@ -148,12 +175,22 @@ async function disconnect() {
 async function sendHex(hexStr) {
   if (!writer) return;
   const bytes = new Uint8Array(hexStr.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
-  await writer.write(bytes);
+  try {
+    await writer.write(bytes);
+  } catch (err) {
+    // Writer is gone (unplugged): let the disconnect path own the UI reset.
+  }
 }
 
 async function readLoop() {
   while (port && port.readable && !isDisconnecting) {
-    reader = port.readable.getReader();
+    let localReader = null;
+    try {
+      localReader = port.readable.getReader();
+    } catch (err) {
+      break;
+    }
+    reader = localReader;
     let accumulated = "";
     try {
       while (true) {
@@ -165,11 +202,17 @@ async function readLoop() {
     } catch (e) {
       break;
     } finally {
-      try {
-        reader.releaseLock();
-      } catch (e) {}
-      reader = null;
+      try { localReader.releaseLock(); } catch (e) {}
+      if (reader === localReader) reader = null;
     }
+  }
+
+  // The link dropped without the user asking (unplugged, out of range).
+  if (!isDisconnecting && port) {
+    try { await port.close(); } catch (e) {}
+    port = null;
+    writer = null;
+    setOffline();
   }
 }
 
@@ -291,7 +334,10 @@ function generatePayload() {
 }
 
 function pushEqRam() {
-  if (writer) writer.write(generatePayload());
+  if (!writer) return;
+  // Fire-and-forget, but a write on a vanishing stream rejects; the stream spec
+  // still serialises these, so just keep the rejection from going unhandled.
+  writer.write(generatePayload()).catch(() => {});
 }
 
 function setEqValues(vals, syncHw = false) {
@@ -473,6 +519,19 @@ window.addEventListener("DOMContentLoaded", async () => {
   refreshPresetDropdown();
   setControlsEnabled(false);
 
+  // Connect/Disconnect button. Wire it before auto-connect so a failed probe
+  // still leaves a working button.
+  const connectBtn = document.getElementById("btn-connect");
+  if (connectBtn) connectBtn.onclick = connectOrApply;
+
+  // Lock screen CTA
+  const lockBtn = document.getElementById("btn-lock-connect");
+  if (lockBtn) lockBtn.onclick = connectOrApply;
+
+  // Sync button
+  const syncBtn = document.getElementById("btn-sync");
+  if (syncBtn) syncBtn.onclick = syncHardwareState;
+
   // Auto-connect if device is available
   try {
     const ports = await navigator.serial.getPorts();
@@ -484,8 +543,7 @@ window.addEventListener("DOMContentLoaded", async () => {
 
       setHud("ONLINE", 100, "BLUETOOTH SERIAL");
       setStatus("Status: Connected.");
-      const btn = document.getElementById("btn-connect");
-      if (btn) btn.textContent = "DISCONNECT";
+      if (connectBtn) connectBtn.textContent = "DISCONNECT";
 
       setControlsEnabled(true);
       toast("Auto-connected to TOZO HT3");
@@ -493,20 +551,10 @@ window.addEventListener("DOMContentLoaded", async () => {
       requestMasterState();
     }
   } catch (err) {
+    port = null;
+    writer = null;
     console.log("No device to auto-connect:", err);
   }
-
-  // Connect/Disconnect button
-  const connectBtn = document.getElementById("btn-connect");
-  if (connectBtn) connectBtn.onclick = connectOrApply;
-
-  // Lock screen CTA
-  const lockBtn = document.getElementById("btn-lock-connect");
-  if (lockBtn) lockBtn.onclick = connectOrApply;
-
-  // Sync button
-  const syncBtn = document.getElementById("btn-sync");
-  if (syncBtn) syncBtn.onclick = syncHardwareState;
 
   // ANC selector
   const ancSelect = document.getElementById("ancSelect");
@@ -574,7 +622,7 @@ window.addEventListener("DOMContentLoaded", async () => {
       const name = prompt("Enter Preset Name:");
       if (name && name.trim()) {
         customPresets[name.trim()] = sliders.map(s => parseInt(s.value));
-        localStorage.setItem('tozo_custom_presets', JSON.stringify(customPresets));
+        savePresets();
         refreshPresetDropdown(`custom:${name.trim()}`);
         toast(`Preset '${name.trim()}' added`);
       }
@@ -587,7 +635,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     btnSavePreset.onclick = () => {
       if (activeCustomPreset) {
         customPresets[activeCustomPreset] = sliders.map(s => parseInt(s.value));
-        localStorage.setItem('tozo_custom_presets', JSON.stringify(customPresets));
+        savePresets();
         toast(`Preset '${activeCustomPreset}' updated`);
       }
     };
@@ -599,7 +647,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     btnDelPreset.onclick = () => {
       if (activeCustomPreset && confirm(`Delete preset '${activeCustomPreset}'?`)) {
         delete customPresets[activeCustomPreset];
-        localStorage.setItem('tozo_custom_presets', JSON.stringify(customPresets));
+        savePresets();
         activeCustomPreset = "";
         refreshPresetDropdown("builtin:0");
         toast("Preset deleted");
