@@ -84,6 +84,7 @@ function renderDevices(pairedIds, deviceMap) {
         <p class="empty-text">Use <strong>Pair Device</strong> to connect a supported mouse, keyboard or headset.</p>
       </div>`;
     if (moreHost) moreHost.innerHTML = "";
+    renderSupported(pairedIds);
     return;
   }
 
@@ -155,6 +156,45 @@ function renderDevices(pairedIds, deviceMap) {
   }
 
   refreshBatteries(visiblePairs);
+  renderSupported(pairedIds);
+}
+
+/* Every registry entry, so the hub advertises the supported hardware even when
+   nothing is paired yet. Paired entries stay in the list (badged) rather than
+   disappearing, so the dropdown always answers "what does ChesHub support?".
+   Link targets are registry constants, the same paths the cards use. */
+function renderSupported(pairedIds) {
+  const host = document.getElementById("hub-supported");
+  if (!host) return;
+  if (!REGISTRY.length) { host.innerHTML = ""; return; }
+
+  const icons = (window.ChesHubRegistry && window.ChesHubRegistry.icons) || {};
+  const wasOpen = !!host.querySelector("details[open]");
+
+  const rows = REGISTRY.map((entry) => {
+    const paired = pairedIds.has(entry.id);
+    const art = entry.image
+      ? `<img class="supported-art" src="${entry.image}" alt="" loading="lazy" decoding="async">`
+      : `<svg class="supported-icon" viewBox="0 0 24 24" aria-hidden="true">${icons[entry.kind] || icons.mouse || ""}</svg>`;
+    return `
+      <a class="supported-row" href="${entry.path}">
+        <span class="supported-glyph">${art}</span>
+        <span class="supported-text">
+          <span class="supported-name">${entry.name}</span>
+          <span class="supported-type">${entry.type}</span>
+        </span>
+        <span class="supported-state${paired ? " is-paired" : ""}">${paired ? "Paired" : "Not paired"}</span>
+      </a>`;
+  }).join("");
+
+  host.innerHTML = `
+    <details class="supported-details"${wasOpen ? " open" : ""}>
+      <summary class="supported-toggle">
+        <span>Other supported devices</span>
+        <span class="supported-count">${REGISTRY.length}</span>
+      </summary>
+      <div class="supported-list">${rows}</div>
+    </details>`;
 }
 
 /* Battery reads are read-only queries copied from each device driver. A failed
