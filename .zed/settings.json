@@ -1,0 +1,32 @@
+{
+  "tab_size": 2,
+  "hard_tabs": false,
+  "format_on_save": "off",
+  "autosave": "on_focus_change",
+  "show_whitespace": "selection",
+  "trim_trailing_whitespace_on_save": true,
+  "ensure_final_newline_on_save": true,
+  "git": {
+    "git_gutter": "tracked_files"
+  },
+  "languages": {
+    "JavaScript": {
+      "tab_size": 2,
+      "formatter": "language_server",
+      "inlay_hints": {
+        "enabled": true,
+        "show_type_hints": true,
+        "show_parameter_hints": true
+      }
+    },
+    "HTML": {
+      "tab_size": 2
+    },
+    "CSS": {
+      "tab_size": 2
+    },
+    "Markdown": {
+      "trim_trailing_whitespace_on_save": false
+    }
+  }
+}

@@ -1,0 +1,30 @@
+[
+  {
+    "label": "serve: localhost:8000",
+    "command": "python -m http.server 8000",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "use_new_terminal": true,
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "serve: npx serve (fallback)",
+    "command": "npx --yes serve . -l 8000",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "use_new_terminal": true,
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "check: preflight (node .zed/check.mjs)",
+    "command": "node .zed/check.mjs",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "reveal": "always"
+  },
+  {
+    "label": "check: syntax only",
+    "command": "node --check assets/js/devices.js && node --check assets/js/studio.js && node --check assets/js/theme.js && node --check assets/js/hub.js && node --check devices/ajazz-aj139/driver.js && node --check devices/tecknet-tk-gm012/driver.js && node --check devices/ilovbee-b75/driver.js && node --check devices/ilovbee-b75/keymap.js && node --check devices/tozo-ht3/driver.js",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "reveal": "always"
+  }
+]
